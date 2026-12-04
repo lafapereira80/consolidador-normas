@@ -224,6 +224,63 @@ def _itens_para_texto_e_imagens(itens):
             textos.append(it)
     return "\n\n".join(textos), imagens
 
+_clientes_ia, _clientes_lock = {}, threading.Lock()
+
+def _cliente(chave_cache, fabrica):
+    with _clientes_lock:
+        if chave_cache not in _clientes_ia:
+            _clientes_ia[chave_cache] = fabrica()
+        return _clientes_ia[chave_cache]
+
+def _espera(tentativa):
+    return min(tentativa * 3, 10)
+
+_TIMEOUT_IA_S = 180
+
+from ia_erros import classificar, permanente, resumo, RETENTAR, PULAR_PROVEDOR, COTA_DIARIA
+
+_bloqueios, _bloqueios_lock = {}, threading.Lock()
+_TTL_MODELO_S = 1800   # modelo fora do plano/inexistente: não insistir por 30 min
+_TTL_PROVEDOR_S = 600  # provedor sem chave válida/sem modelos utilizáveis: não insistir por 10 min
+
+def _bloqueado(chave):
+    with _bloqueios_lock:
+        ate = _bloqueios.get(chave)
+        if ate and ate > time.time(): return True
+        _bloqueios.pop(chave, None)
+        return False
+
+def _bloquear(chave, ttl):
+    with _bloqueios_lock:
+        _bloqueios[chave] = time.time() + ttl
+
+def _laco_modelos(rotulo, modelos, chamar, fila_msg):
+    """Percorre os modelos do provedor. 429/5xx => backoff; 403/404/tier/formato => próximo modelo; 401/402 => abandona o provedor.
+    Nunca aborta no primeiro erro desconhecido (antes um 403 de plano interrompia o fallback inteiro)."""
+    erros = []
+    for modelo in modelos:
+        if _bloqueado((rotulo, modelo)):
+            erros.append(f"{modelo}: indisponível neste plano (ignorado temporariamente)")
+            continue
+        for tentativa in range(1, 4):
+            try:
+                return chamar(modelo)
+            except Exception as e:
+                formato = isinstance(e, (ValidationError, json.JSONDecodeError))
+                tipo = "formato" if formato else classificar(e)
+                erros.append(f"{modelo}: {resumo(e)}")
+                if tipo == RETENTAR and tentativa < 3:
+                    st.toast(f"⚡ {fila_msg} ({modelo}). Tentativa {tentativa}/3...", icon="⏳")
+                    time.sleep(_espera(tentativa)); continue
+                if tipo == PULAR_PROVEDOR:
+                    _bloquear((rotulo, "*"), _TTL_PROVEDOR_S)
+                    raise Exception(f"{rotulo}: chave/credencial recusada ({resumo(e)})")
+                if tipo != "formato" and tipo != RETENTAR and permanente(e):
+                    _bloquear((rotulo, modelo), _TTL_MODELO_S)
+                st.toast(f"⚠️ {modelo} indisponível ({'cota diária' if tipo == COTA_DIARIA else 'plano/formato'}). Pulando...", icon="⏭️")
+                break
+    raise Exception(f"{rotulo}: todos os modelos falharam. " + " | ".join(erros[-4:]))
+
 def _itens_para_parts_gemini(itens):
     partes = []
     for it in itens:
@@ -238,53 +295,27 @@ def _validar_resposta_gemini(resp):
     if candidatos:
         finish = getattr(candidatos[0], "finish_reason", None)
         finish_str = str(finish) if finish else ""
-        if "MAX_TOKENS" in finish_str:
-            raise Exception("A resposta da IA foi cortada por limite de tokens.")
-        if "SAFETY" in finish_str or "PROHIBITED" in finish_str:
-            raise Exception("Bloqueado por política de segurança.")
-    if not getattr(resp, "text", None):
-        raise Exception("Resposta vazia da IA.")
+        if "MAX_TOKENS" in finish_str: raise Exception("A resposta da IA foi cortada por limite de tokens.")
+        if "SAFETY" in finish_str or "PROHIBITED" in finish_str: raise Exception("Bloqueado por política de segurança.")
+    if not getattr(resp, "text", None): raise Exception("Resposta vazia da IA.")
 
-def _chamar_gemini(chave, itens, response_schema, modelos):
-    client = genai.Client(api_key=chave)
-    config = types.GenerateContentConfig(
-        response_mime_type="application/json",
-        response_schema=response_schema,
-        system_instruction=SYSTEM_INSTRUCTION_IDENTIFICACAO,
-        thinking_config=types.ThinkingConfig(thinking_level="low"),
-    )
+def _chamar_gemini(chave, itens, response_schema, modelos, thinking_level="low"):
+    client = _cliente(("gemini", chave), lambda: genai.Client(api_key=chave, http_options=types.HttpOptions(timeout=_TIMEOUT_IA_S * 1000)))
     contents = _itens_para_parts_gemini(itens)
-    ultimo_erro = None
-    for modelo in modelos:
-        cota_diaria_esgotada = False
-        for tentativa in range(1, 4):
-            try:
-                resp = _com_vaga(client.models.generate_content, model=modelo, contents=contents, config=config)
-                _validar_resposta_gemini(resp)
-                dados = json.loads(resp.text)
-                return response_schema.model_validate(dados)
-            except Exception as e:
-                ultimo_erro = e
-                erro_str = str(e).upper()
-                if "PERDAY" in erro_str.replace(" ", "") or "FREE_TIER" in erro_str:
-                    st.toast(f"⚠️ Cota diária do {modelo} esgotada. Pulando para o próximo modelo...", icon="📅")
-                    cota_diaria_esgotada = True
-                    break
-                elif "429" in erro_str or "RESOURCE_EXHAUSTED" in erro_str or "503" in erro_str or "UNAVAILABLE" in erro_str:
-                    if tentativa < 3:
-                        tempo_espera = min(tentativa * 3, 10)
-                        st.toast(f"⚡ Fila no Google ({modelo}). Tentativa {tentativa}/3...", icon="⏳")
-                        time.sleep(tempo_espera)
-                        continue
-                    break
-                elif "404" in erro_str or "NOT_FOUND" in erro_str or "400" in erro_str:
-                    st.toast(f"⚠️ Modelo {modelo} indisponível. Pulando...", icon="⏭️")
-                    break
-                else:
-                    raise e
-        if cota_diaria_esgotada:
-            continue
-    raise Exception(f"Google Gemini: todos os modelos falharam. Último erro: {ultimo_erro}")
+    def _config(com_thinking):
+        kw = dict(response_mime_type="application/json", response_schema=response_schema, system_instruction=SYSTEM_INSTRUCTION_IDENTIFICACAO)
+        if com_thinking:
+            kw["thinking_config"] = types.ThinkingConfig(thinking_level=thinking_level)
+        return types.GenerateContentConfig(**kw)
+    def _um_modelo(modelo):
+        try:
+            resp = _com_vaga(client.models.generate_content, model=modelo, contents=contents, config=_config(True))
+        except Exception as e:
+            if "THINKING" not in str(e).upper(): raise
+            resp = _com_vaga(client.models.generate_content, model=modelo, contents=contents, config=_config(False))  # modelo sem 'thinking_level'
+        _validar_resposta_gemini(resp)
+        return response_schema.model_validate(json.loads(resp.text))
+    return _laco_modelos("Google Gemini", modelos, _um_modelo, "Fila no Google")
 
 def _montar_mensagens_openai_like(itens, response_schema):
     texto, imagens = _itens_para_texto_e_imagens(itens)
@@ -293,90 +324,44 @@ def _montar_mensagens_openai_like(itens, response_schema):
     for mime, dados in imagens:
         b64 = base64.b64encode(dados).decode()
         conteudo_usuario.append({"type": "image_url", "image_url": {"url": f"data:{mime};base64,{b64}"}})
-    return [
+    mensagens = [
         {"role": "system", "content": SYSTEM_INSTRUCTION_IDENTIFICACAO},
         {"role": "user", "content": conteudo_usuario if imagens else texto},
     ]
+    return mensagens
+
+def _resposta_openai_like(resp, response_schema):
+    bruto = _extrair_json_bruto(resp.choices[0].message.content)
+    return response_schema.model_validate(json.loads(bruto))
 
 def _chamar_groq(chave, itens, response_schema, modelos):
     if not PROVEDORES_IA["Groq (GPT-OSS)"].get("visao", True) and _itens_para_texto_e_imagens(itens)[1]:
         raise Exception("Groq (GPT-OSS) não processa imagens (modelos somente texto); usando outro provedor.")
-    if Groq is None:
-        raise Exception("Biblioteca 'groq' não instalada no servidor.")
-    client = Groq(api_key=chave)
+    if Groq is None: raise Exception("Biblioteca 'groq' não instalada no servidor.")
+    client = _cliente(("groq", chave), lambda: Groq(api_key=chave, timeout=_TIMEOUT_IA_S, max_retries=0))
     mensagens = _montar_mensagens_openai_like(itens, response_schema)
-    ultimo_erro = None
-    for modelo in modelos:
-        for tentativa in range(1, 4):
-            try:
-                resp = _com_vaga(client.chat.completions.create, model=modelo, messages=mensagens, response_format={"type": "json_object"}, temperature=0.1)
-                bruto = _extrair_json_bruto(resp.choices[0].message.content)
-                return response_schema.model_validate(json.loads(bruto))
-            except Exception as e:
-                ultimo_erro = e
-                erro_str = str(e).upper()
-                if "429" in erro_str or "RATE_LIMIT" in erro_str or "503" in erro_str:
-                    if tentativa < 3:
-                        time.sleep(min(tentativa * 3, 10))
-                        continue
-                    break
-                elif "404" in erro_str or "NOT_FOUND" in erro_str or isinstance(e, (ValidationError, json.JSONDecodeError)):
-                    break
-                else:
-                    raise e
-    raise Exception(f"Groq: todos os modelos falharam. Último erro: {ultimo_erro}")
+    def _um(modelo):
+        resp = _com_vaga(client.chat.completions.create, model=modelo, messages=mensagens, response_format={"type": "json_object"}, temperature=0.1)
+        return _resposta_openai_like(resp, response_schema)
+    return _laco_modelos("Groq", modelos, _um, "Fila na Groq")
 
 def _chamar_openrouter(chave, itens, response_schema, modelos):
-    if OpenAI is None:
-        raise Exception("Biblioteca 'openai' não instalada no servidor.")
-    client = OpenAI(api_key=chave, base_url="https://openrouter.ai/api/v1")
+    if OpenAI is None: raise Exception("Biblioteca 'openai' não instalada no servidor.")
+    client = _cliente(("openrouter", chave), lambda: OpenAI(api_key=chave, base_url="https://openrouter.ai/api/v1", timeout=_TIMEOUT_IA_S, max_retries=0))
     mensagens = _montar_mensagens_openai_like(itens, response_schema)
-    ultimo_erro = None
-    for modelo in modelos:
-        for tentativa in range(1, 4):
-            try:
-                resp = _com_vaga(client.chat.completions.create, model=modelo, messages=mensagens, response_format={"type": "json_object"}, temperature=0.1)
-                bruto = _extrair_json_bruto(resp.choices[0].message.content)
-                return response_schema.model_validate(json.loads(bruto))
-            except Exception as e:
-                ultimo_erro = e
-                erro_str = str(e).upper()
-                if "429" in erro_str or "RATE_LIMIT" in erro_str or "503" in erro_str:
-                    if tentativa < 3:
-                        time.sleep(min(tentativa * 3, 10))
-                        continue
-                    break
-                elif "404" in erro_str or "NOT_FOUND" in erro_str or "NOT A VALID MODEL" in erro_str or "400" in erro_str or "402" in erro_str or "CREDITS" in erro_str or isinstance(e, (ValidationError, json.JSONDecodeError)):
-                    break
-                else:
-                    raise e
-    raise Exception(f"OpenRouter: todos os modelos falharam. Último erro: {ultimo_erro}")
+    def _um(modelo):
+        resp = _com_vaga(client.chat.completions.create, model=modelo, messages=mensagens, response_format={"type": "json_object"}, temperature=0.1)
+        return _resposta_openai_like(resp, response_schema)
+    return _laco_modelos("OpenRouter", modelos, _um, "Fila no OpenRouter")
 
 def _chamar_mistral(chave, itens, response_schema, modelos):
-    if Mistral is None:
-        raise Exception("Biblioteca 'mistralai' não instalada no servidor.")
-    client = Mistral(api_key=chave)
+    if Mistral is None: raise Exception("Biblioteca 'mistralai' não instalada no servidor.")
+    client = _cliente(("mistral", chave), lambda: Mistral(api_key=chave, timeout_ms=_TIMEOUT_IA_S * 1000))
     mensagens = _montar_mensagens_openai_like(itens, response_schema)
-    ultimo_erro = None
-    for modelo in modelos:
-        for tentativa in range(1, 4):
-            try:
-                resp = _com_vaga(client.chat.complete, model=modelo, messages=mensagens, response_format={"type": "json_object"}, temperature=0.1)
-                bruto = _extrair_json_bruto(resp.choices[0].message.content)
-                return response_schema.model_validate(json.loads(bruto))
-            except Exception as e:
-                ultimo_erro = e
-                erro_str = str(e).upper()
-                if "429" in erro_str or "CAPACITY" in erro_str or "503" in erro_str:
-                    if tentativa < 3:
-                        time.sleep(min(tentativa * 3, 10))
-                        continue
-                    break
-                elif "404" in erro_str or "NOT_FOUND" in erro_str or isinstance(e, (ValidationError, json.JSONDecodeError)):
-                    break
-                else:
-                    raise e
-    raise Exception(f"Mistral AI: todos os modelos falharam. Último erro: {ultimo_erro}")
+    def _um(modelo):
+        resp = _com_vaga(client.chat.complete, model=modelo, messages=mensagens, response_format={"type": "json_object"}, temperature=0.1)
+        return _resposta_openai_like(resp, response_schema)
+    return _laco_modelos("Mistral AI", modelos, _um, "Fila na Mistral")
 
 def _chamar_por_motor(motor, chave, itens, response_schema, modelos):
     if motor == "gemini":
@@ -389,25 +374,37 @@ def _chamar_por_motor(motor, chave, itens, response_schema, modelos):
         return _chamar_mistral(chave, itens, response_schema, modelos)
     raise Exception(f"Provedor desconhecido: {motor}")
 
+_ROTULO_BLOQUEIO = {"gemini": "Google Gemini", "groq": "Groq", "openrouter": "OpenRouter", "mistral": "Mistral AI"}
+
 def executar_com_fallback(chave, itens, response_schema, provedor):
-    cfg = PROVEDORES_IA[provedor]
-    try:
-        return _chamar_por_motor(cfg["motor"], chave, itens, response_schema, cfg["modelos"])
-    except Exception as erro_provedor_escolhido:
-        outros = [p for p in PROVEDORES_IA if p != provedor]
-        ultimo_erro = erro_provedor_escolhido
-        for nome_alt in outros:
-            chave_alt = obter_chave_provedor(nome_alt)
-            if not chave_alt:
-                continue
-            try:
-                st.toast(f"🔀 {provedor} indisponível. Tentando com {nome_alt}...", icon="🔁")
-                cfg_alt = PROVEDORES_IA[nome_alt]
-                return _chamar_por_motor(cfg_alt["motor"], chave_alt, itens, response_schema, cfg_alt["modelos"])
-            except Exception as e2:
-                ultimo_erro = e2
-                continue
-        raise Exception(f"{provedor} falhou e nenhum provedor alternativo configurado deu certo. Último erro: {ultimo_erro}")
+    """Tenta o provedor escolhido e, se falhar, TODOS os demais com chave configurada. O erro final reúne o motivo de cada um."""
+    tem_imagem = bool(_itens_para_texto_e_imagens(itens)[1])
+    ordem = [provedor] + [p for p in PROVEDORES_IA if p != provedor]
+    falhas, resultado = [], None
+    for i, nome in enumerate(ordem):
+        cfg = PROVEDORES_IA[nome]
+        chave_p = chave if i == 0 else obter_chave_provedor(nome)
+        if not chave_p:
+            continue
+        if tem_imagem and not cfg.get("visao", True):
+            continue
+        rotulo = _ROTULO_BLOQUEIO.get(cfg["motor"], nome)
+        if i > 0 and _bloqueado((rotulo, "*")):
+            falhas.append(f"{nome}: ignorado (credencial recusada recentemente)"); continue
+        try:
+            if i > 0:
+                st.toast(f"🔀 {provedor} indisponível. Tentando automaticamente com {nome}...", icon="🔁")
+            resultado = _chamar_por_motor(cfg["motor"], chave_p, itens, response_schema, cfg["modelos"])
+            break
+        except Exception as e:
+            falhas.append(f"{nome}: {resumo(e, 400)}")
+    if resultado is None:
+        raise Exception(f"{provedor} falhou e nenhum provedor alternativo configurado deu certo. Detalhes -> " + " || ".join(falhas))
+
+    class _RespCompat:
+        def __init__(self, obj): self.text = obj.model_dump_json()
+    return _RespCompat(resultado)
+
 
 # ----------------- EXTRAÇÃO DE CONTEÚDO DO PDF (mesma técnica do Autopilot) -----------------
 @st.cache_data(show_spinner=False, max_entries=20)
