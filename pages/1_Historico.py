@@ -210,6 +210,7 @@ with tab_normas:
                             "html_cons": exportacao.gerar_html_dinamico(estado, "consolidada"),
                             "html_alt": exportacao.gerar_html_dinamico(estado, "alterada"),
                             "pdf_cons": exportacao.gerar_pdf_dinamico(estado, "consolidada") if exportacao.HAS_WEASYPRINT else None,
+                            "pdf_alt": exportacao.gerar_pdf_dinamico(estado, "alterada") if exportacao.HAS_WEASYPRINT else None,
                         }
                     except Exception as e:
                         st.error(f"Não foi possível gerar: {e}")
@@ -218,6 +219,10 @@ with tab_normas:
                     nome_arq = re.sub(r"[^\w.-]+", "_", titulo)
                     if arq.get("pdf_cons"):
                         st.download_button("PDF consolidada", arq["pdf_cons"], file_name=f"{nome_arq}_Cons.pdf", mime="application/pdf", key=f"dl_pdf_{base_id}", use_container_width=True)
+                    if arq.get("pdf_alt"):
+                        st.download_button("PDF alterada", arq["pdf_alt"], file_name=f"{nome_arq}_Alt.pdf", mime="application/pdf", key=f"dl_pdfa_{base_id}", use_container_width=True)
+                    if not exportacao.HAS_WEASYPRINT:
+                        st.caption("PDF indisponível neste servidor (WeasyPrint ausente).")
                     st.download_button("HTML consolidada", arq["html_cons"], file_name=f"{nome_arq}_Cons.html", mime="text/html", key=f"dl_hc_{base_id}", use_container_width=True)
                     st.download_button("HTML alterada", arq["html_alt"], file_name=f"{nome_arq}_Alt.html", mime="text/html", key=f"dl_ha_{base_id}", use_container_width=True)
             if alts:
