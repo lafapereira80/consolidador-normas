@@ -37,6 +37,8 @@ from menu_utils import configurar_pagina, renderizar_cabecalho, renderizar_menu,
 from db_utils import obter_supabase, obter_repositorio, kpis_cache
 import concorrencia as conc
 import ui_theme as ui
+import copy
+import exportacao
 
 configurar_pagina("Identificar e Cruzar", "⚖️")
 
@@ -476,12 +478,23 @@ def processar_arquivo(arquivo, api_key, provedor):
     itens = extrair_conteudo_cache(file_bytes, arquivo.name)
     prompt = [f"Identifique os metadados deste documento e detecte se ele altera/acrescenta/revoga outro ato. ARQUIVO: {arquivo.name}"]
     prompt.extend(_itens_para_identificacao(itens))
-    resultado = executar_com_fallback(api_key.strip(), prompt, IdentificacaoAto, provedor)
-    identificacao = resultado.model_dump()
-
     texto_integra, _ = _itens_para_texto_e_imagens(itens)
     if not texto_integra:
         texto_integra = f"[Documento {arquivo.name} extraído via OCR de imagem]"
+
+    identificacao, reaproveitada = None, False
+    salva = repo.buscar_leitura_salva(arquivo.name, texto_integra)
+    if salva:
+        try:
+            identificacao = IdentificacaoAto.model_validate(salva).model_dump()
+            reaproveitada = True
+        except Exception:
+            identificacao = None
+    if identificacao is None:
+        resultado = executar_com_fallback(api_key.strip(), prompt, IdentificacaoAto, provedor)
+        identificacao = resultado.model_dump()
+
+    ato_lido = repo.localizar_ato_lido(identificacao)
 
     achados = []
     algum_pendente = False
@@ -499,7 +512,62 @@ def processar_arquivo(arquivo, api_key, provedor):
         salvo_leitura = repo.salvar_leitura(arquivo.name, texto_integra, identificacao)
 
     dependentes = repo.buscar_dependentes_pendentes(identificacao.get("numero_documento"))
-    return {"arquivo": arquivo.name, "identificacao": identificacao, "achados": achados, "dependentes": dependentes, "salvo_leitura": salvo_leitura}
+    return {"arquivo": arquivo.name, "identificacao": identificacao, "achados": achados, "dependentes": dependentes, "salvo_leitura": salvo_leitura,
+            "ato_lido": ato_lido, "leitura_reaproveitada": reaproveitada}
+
+
+# ----------------- ATO JÁ LIDO NO BANCO: ajuste e exportação -----------------
+def _abrir_para_ajuste(base_id):
+    estado = repo.carregar_estado_base(base_id)
+    if not estado or not (estado.get("norma_base") or {}).get("nome_padronizado"):
+        st.error("Esta norma não tem texto consolidado salvo no banco.", icon=":material/error:")
+        return
+    ss["dados_processados"] = {"consolidacoes_geradas": [estado], "referencias_pendentes": [], "arquivos_nao_alterados": [],
+                               "arquivos_nao_classificados": [], "mensagens": [("info", "Norma carregada do banco de dados. Ajuste, exporte ou salve.")], "erros": []}
+    ss["dados_originais_ia"] = copy.deepcopy(ss["dados_processados"])
+    ss["exports_cons"] = {}
+    ss["uploader_cons_ver"] = ss.get("uploader_cons_ver", 0) + 1
+    from menu_utils import _resolver_caminho
+    st.switch_page(_resolver_caminho("pages/3_Consolidar_Norma.py", ("consolidar",)))
+
+
+def _bloco_ato_lido(lido, chave):
+    base_id = lido["base_id"]
+    nome_base = lido.get("nome_base") or f"Norma {base_id}"
+    if lido["papel"] == "base":
+        msg = f"Este ato já foi lido e consolidado no banco: <b>{escape(str(nome_base))}</b>."
+    else:
+        msg = (f"Este ato já foi lido e aplicado à norma <b>{escape(str(nome_base))}</b> no banco. "
+               f"A versão alterada e a consolidada dessa norma já incluem as alterações dele.")
+    ui.cartao(f'{ui.icone("check", 17)} Ato já lido · trazido do banco', f"<p>{msg}</p>", "ok",
+              "Ajuste o texto ou exporte as versões alterada e consolidada sem reprocessar.")
+    c1, c2 = st.columns(2)
+    if c1.button("Abrir para ajuste", key=f"ajuste_{chave}", type="primary", icon=":material/edit_note:", use_container_width=True):
+        _abrir_para_ajuste(base_id)
+    chave_exp = f"exp_ident_{chave}"
+    with c2.popover("Exportar versões", icon=":material/download:", use_container_width=True):
+        if st.button("Preparar arquivos", key=f"prep_ident_{chave}", use_container_width=True):
+            estado = repo.carregar_estado_base(base_id)
+            if not estado:
+                st.error("Esta norma não tem texto consolidado salvo no banco.")
+            else:
+                arqs, falhas = {}, []
+                for fmt, fn in (("html", exportacao.gerar_html_dinamico), ("pdf", exportacao.gerar_pdf_dinamico)):
+                    for tv in ("alterada", "consolidada"):
+                        try:
+                            arqs[(fmt, tv)] = fn(estado, tv)
+                        except Exception as e:
+                            falhas.append(f"{fmt.upper()} {tv}: {e}")
+                ss[chave_exp] = {"arqs": arqs, "falhas": falhas}
+        pronto = ss.get(chave_exp)
+        if pronto:
+            for f in pronto["falhas"]:
+                st.error(f"Falha ao gerar {f}")
+            nome_arq = re.sub(r"[^\w.-]+", "_", str(nome_base))
+            mimes = {"html": "text/html", "pdf": "application/pdf"}
+            for (fmt, tv), dado in pronto["arqs"].items():
+                st.download_button(f"{fmt.upper()} {tv}", dado, file_name=f"{nome_arq}_{'Alt' if tv == 'alterada' else 'Cons'}.{fmt}",
+                                   mime=mimes[fmt], key=f"dl_ident_{fmt}_{tv}_{chave}", use_container_width=True)
 
 
 # ----------------- FRONT-END -----------------
@@ -590,6 +658,10 @@ if resultados:
             c4.markdown(f"**Data**<br>{escape(str(ident.get('data_assinatura') or '—'))}", unsafe_allow_html=True)
             if ident.get("ementa"):
                 st.caption(f"Ementa: {ident['ementa']}")
+            if res.get("leitura_reaproveitada"):
+                st.markdown(ui.badge("Leitura anterior reaproveitada do banco (sem nova chamada à IA)", "info"), unsafe_allow_html=True)
+            if res.get("ato_lido"):
+                _bloco_ato_lido(res["ato_lido"], re.sub(r"\W+", "_", f"{res['arquivo']}_{res['ato_lido']['base_id']}"))
             if res.get("salvo_leitura"):
                 st.markdown(ui.badge("Salvo no banco para cruzamentos futuros", "ok"), unsafe_allow_html=True)
             elif not any(a.get("salvo_pendente") for a in res.get("achados", [])):
