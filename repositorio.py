@@ -184,6 +184,60 @@ class Repositorio:
                     return False
                 raise
 
+    # ================================================================== ato já lido (reaproveitar o que está no banco)
+    @staticmethod
+    def _norm_num(v):
+        return re.sub(r"\s+", "", str(v or "")).lower()
+
+    def localizar_ato_lido(self, identificacao):
+        """Se o ato identificado já existe no banco, devolve {'papel': 'base'|'alteradora', 'base_id', 'nome_base', 'nome_ato'}.
+        Busca leve (sem o JSON consolidado). Comparação exata do número normalizado e do tipo."""
+        num = self._norm_num(identificacao.get("numero_documento"))
+        tipo = str(identificacao.get("tipo_documento") or "").strip().upper()
+        if not num:
+            return None
+        try:
+            cand = self.sb.table("portarias_base").select("id, nome_padronizado, tipo_documento, numero_documento") \
+                .ilike("numero_documento", f"%{str(identificacao.get('numero_documento')).strip()}%").limit(20).execute().data or []
+            for c in cand:
+                if self._norm_num(c.get("numero_documento")) == num and (not tipo or str(c.get("tipo_documento") or "").strip().upper() == tipo):
+                    return {"papel": "base", "base_id": c["id"], "nome_base": c.get("nome_padronizado"), "nome_ato": c.get("nome_padronizado")}
+        except Exception:
+            pass
+        try:
+            cand = self.sb.table("portarias_alteradoras").select("portaria_base_id, nome_padronizado, tipo_documento, numero_documento, portarias_base(nome_padronizado)") \
+                .ilike("numero_documento", f"%{str(identificacao.get('numero_documento')).strip()}%").limit(20).execute().data or []
+            for c in cand:
+                if self._norm_num(c.get("numero_documento")) == num and (not tipo or str(c.get("tipo_documento") or "").strip().upper() == tipo):
+                    return {"papel": "alteradora", "base_id": c["portaria_base_id"], "nome_ato": c.get("nome_padronizado"),
+                            "nome_base": (c.get("portarias_base") or {}).get("nome_padronizado")}
+        except Exception:
+            pass
+        return None
+
+    def carregar_estado_base(self, base_id):
+        """Estado consolidado completo (dict) salvo no banco para a base, ou None."""
+        try:
+            r = self.sb.table("portarias_base").select("documento_consolidado_json").eq("id", base_id).limit(1).execute().data or []
+            est = _como_dict(r[0].get("documento_consolidado_json")) if r else {}
+            return est or None
+        except Exception:
+            return None
+
+    def buscar_leitura_salva(self, nome_arquivo, texto_integra):
+        """Leitura anterior do MESMO arquivo (mesmo nome e mesmo texto) em atos_importados -> estrutura_json, evitando nova chamada à IA."""
+        try:
+            rows = self.sb.table("atos_importados").select("texto_integra, estrutura_json").eq("nome_arquivo_original", nome_arquivo) \
+                .order("criado_em", desc=True).limit(5).execute().data or []
+        except Exception:
+            return None
+        alvo = (texto_integra or "")[:100000]
+        for r in rows:
+            est = _como_dict(r.get("estrutura_json"))
+            if est.get("numero_documento") and (r.get("texto_integra") or "") == alvo:
+                return est
+        return None
+
     # ================================================================== consolidação
     def resgatar_memoria(self):
         try:
