@@ -1013,7 +1013,7 @@ def _processar_cascata_lotes(key, provedor, arquivo_base, alteradoras, textos_ex
     return cons
 
 
-def _processar_cascata_grupo(key, provedor, arquivo_base, arquivos_alteradores, textos_extraidos, memoria_aprendida, thinking_level="medium"):
+def _cascata_core(key, provedor, arquivo_base, arquivos_alteradores, textos_extraidos, memoria_aprendida, thinking_level="medium"):
     nome_padrao = arquivo_base.get('nome_padronizado_identificado', '')
     reconstruida = bool(arquivo_base.get('_reconstruida_do_banco'))
     estado_json_atual, ja_processadas = _consultar_estado_e_historico(nome_padrao)
@@ -1104,6 +1104,113 @@ def _processar_cascata_grupo(key, provedor, arquivo_base, arquivos_alteradores, 
         resp_loop = executar_com_fallback(key, conteudo_loop, Consolidacao, provedor, thinking_level)
         estado_json_atual = resp_loop.text
     return json.loads(resp_loop.text), mensagens
+
+# ----------------- ORDEM CRONOLÓGICA: reprocessa a partir do original quando entra ato mais antigo que alteração já aplicada -----------------
+from repositorio import converter_para_iso as _data_iso_br
+
+def _data_iso(v):
+    return _data_iso_br(v) or ""
+
+def _snapshot_original(texto_base, assinatura_nome=None, assinatura_cargo=None):
+    try:
+        seg = segmentar_dispositivos(texto_base, assinatura_nome, assinatura_cargo)
+        return [_seg_para_dispositivo(d) for d in seg] if seg else None
+    except Exception:
+        return None
+
+def _texto_base_do_grupo(arquivo_base, textos_extraidos):
+    nome = arquivo_base.get("nome_arquivo_upload")
+    return _texto_unico(textos_extraidos.get(nome)) if nome else None
+
+def _reordenar_cronologicamente(key, provedor, arquivo_base, alteradoras, textos_extraidos, memoria, thinking_level):
+    """(resultado, mensagens) se reprocessou em ordem de data; (None, avisos) se há desordem e não foi possível; (None, []) se está em ordem."""
+    nome_padrao = arquivo_base.get("nome_padronizado_identificado", "")
+    estado_json, ja = _consultar_estado_e_historico(nome_padrao)
+    if not estado_json or not alteradoras:
+        return None, []
+    cons = json.loads(estado_json)
+    ja_low = {j.lower() for j in ja}
+    novas = [a for a in alteradoras if (a.get("nome_padronizado_identificado") or "").lower() not in ja_low]
+    aplicadas = cons.get("normas_alteradoras") or []
+    ultima = max([d for d in (_data_iso(a.get("data_assinatura")) for a in aplicadas) if d], default="")
+    fora = [a for a in novas if a.get("data_oficial_iso") and ultima and a["data_oficial_iso"] < ultima]
+    if not fora:
+        return None, []
+    nomes_fora = ", ".join(a.get("nome_padronizado_identificado") or a.get("nome_arquivo_upload") for a in fora)
+
+    original = repo.carregar_original_base(nome_padrao)
+    if not original:
+        txt = _texto_base_do_grupo(arquivo_base, textos_extraidos)
+        original = _snapshot_original(txt, cons.get("assinatura_nome"), cons.get("assinatura_cargo")) if txt else None
+    if not original:
+        return None, [("warning", f"⚠️ '{nomes_fora}' é ANTERIOR a alteração já aplicada em '{nome_padrao}', mas o texto original da norma não está salvo. "
+                                  f"O ato foi aplicado ao final (a ordem pode divergir). Envie também o arquivo ORIGINAL de '{nome_padrao}' para reprocessar em ordem cronológica.")]
+
+    por_nome = {(a.get("nome_padronizado_identificado") or "").lower(): a for a in alteradoras}
+    textos = dict(textos_extraidos)
+    lista, faltando = list(alteradoras), []
+    for meta in aplicadas:
+        nome = str(meta.get("nome_padronizado", "")).strip()
+        if nome.lower() in por_nome:
+            continue
+        txt = repo.buscar_texto_ato(meta.get("tipo_documento"), meta.get("numero_documento"))
+        if not txt:
+            faltando.append(nome)
+            continue
+        chave_txt = f"banco:{nome}"
+        textos[chave_txt] = [txt if txt.startswith("CONTEÚDO DO ARQUIVO") else f"CONTEÚDO DO ARQUIVO {nome}:\n{txt}"]
+        lista.append({"nome_arquivo_upload": chave_txt, "nome_padronizado_identificado": nome, "data_oficial_iso": _data_iso(meta.get("data_assinatura")), "tipo": "Alteradora"})
+    if faltando:
+        return None, [("warning", f"⚠️ '{nomes_fora}' é ANTERIOR a alteração já aplicada em '{nome_padrao}'. Para reprocessar em ordem cronológica envie também: "
+                                  f"{', '.join(faltando)}. Por ora o ato foi aplicado ao final (a ordem pode divergir).")]
+    lista.sort(key=lambda x: x.get("data_oficial_iso") or "")
+
+    base = copy.deepcopy(cons)
+    base["dispositivos"] = copy.deepcopy(original)
+    base["normas_alteradoras"], base["arquivos_alteradores_identificados"] = [], []
+    mensagens = [("info", f"🔁 '{nomes_fora}' é anterior a alteração já aplicada: '{nome_padrao}' foi reprocessada a partir do texto original, em ordem cronológica "
+                          f"({' → '.join(a.get('nome_padronizado_identificado') or '?' for a in lista)}). Ajustes manuais feitos antes não são preservados: revise o resultado.")]
+    res = _processar_cascata_lotes(key, provedor, arquivo_base, lista, textos, memoria, thinking_level, json.dumps(base), mensagens, None)
+    arqs = list(cons.get("arquivos_alteradores_identificados") or [])
+    for n in res.get("arquivos_alteradores_identificados", []):
+        if not str(n).startswith("banco:") and n not in arqs:
+            arqs.append(n)
+    res["arquivos_alteradores_identificados"] = arqs
+    res["base_original_dispositivos"] = original
+    return res, mensagens
+
+def _registrar_original_e_textos(res, arquivo_base, alteradoras, textos_extraidos):
+    nome_padrao = (res.get("norma_base") or {}).get("nome_padronizado") or arquivo_base.get("nome_padronizado_identificado", "")
+    if not res.get("base_original_dispositivos"):
+        orig = repo.carregar_original_base(nome_padrao)
+        if not orig and not arquivo_base.get("_reconstruida_do_banco"):
+            txt = _texto_base_do_grupo(arquivo_base, textos_extraidos)
+            orig = _snapshot_original(txt, res.get("assinatura_nome"), res.get("assinatura_cargo")) if txt else None
+        if orig:
+            res["base_original_dispositivos"] = orig
+    metas = {str(m.get("nome_padronizado", "")).lower(): m for m in (res.get("normas_alteradoras") or [])}
+    for alt in alteradoras:   # guarda o texto das alteradoras para poder reprocessar em ordem depois
+        try:
+            meta = metas.get((alt.get("nome_padronizado_identificado") or "").lower())
+            txt = _texto_unico(textos_extraidos.get(alt.get("nome_arquivo_upload")))
+            if meta and txt:
+                repo.salvar_leitura(alt["nome_arquivo_upload"], txt, {k: meta.get(k) for k in ("tipo_documento", "numero_documento", "data_assinatura", "orgao_emissor")})
+        except Exception:
+            pass
+
+def _processar_cascata_grupo(key, provedor, arquivo_base, arquivos_alteradores, textos_extraidos, memoria_aprendida, thinking_level="medium"):
+    res, avisos = None, []
+    try:
+        res, avisos = _reordenar_cronologicamente(key, provedor, arquivo_base, arquivos_alteradores, textos_extraidos, memoria_aprendida, thinking_level)
+    except Exception as e:
+        res, avisos = None, [("warning", f"⚠️ Reprocessamento em ordem cronológica não foi possível ({e}); o ato foi aplicado em sequência.")]
+    if res is not None:
+        mensagens = avisos
+    else:
+        res, mensagens = _cascata_core(key, provedor, arquivo_base, arquivos_alteradores, textos_extraidos, memoria_aprendida, thinking_level)
+        mensagens = avisos + mensagens
+    _registrar_original_e_textos(res, arquivo_base, arquivos_alteradores, textos_extraidos)
+    return res, mensagens
 
 def analisar_lote_arquivos(arquivos, key, provedor, thinking_level="medium", dpi_ocr=1.5, max_paginas_ocr=None, progresso=None):
     memoria_aprendida = resgatar_memoria()
