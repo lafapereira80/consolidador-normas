@@ -224,6 +224,31 @@ class Repositorio:
         except Exception:
             return None
 
+    def carregar_original_base(self, nome_padrao):
+        """Dispositivos do texto ORIGINAL da norma (antes de qualquer alteradora), salvos junto do consolidado; ou None."""
+        try:
+            r = self.sb.table("portarias_base").select("documento_consolidado_json").eq("nome_padronizado", nome_padrao).limit(1).execute().data or []
+            orig = _como_dict(r[0].get("documento_consolidado_json")).get("base_original_dispositivos") if r else None
+            return orig or None
+        except Exception:
+            return None
+
+    def buscar_texto_ato(self, tipo, numero):
+        """Texto integral de um ato já lido (atos_importados), para reprocessar alteradoras em ordem cronológica."""
+        num = self._norm_num(numero)
+        if not num:
+            return None
+        try:
+            rows = self.sb.table("atos_importados").select("tipo_documento, numero_documento, texto_integra") \
+                .ilike("numero_documento", f"%{str(numero).strip()}%").limit(20).execute().data or []
+        except Exception:
+            return None
+        t = str(tipo or "").strip().upper()
+        for r in rows:
+            if self._norm_num(r.get("numero_documento")) == num and (not t or str(r.get("tipo_documento") or "").strip().upper() == t) and r.get("texto_integra"):
+                return r["texto_integra"]
+        return None
+
     def buscar_leitura_salva(self, nome_arquivo, texto_integra):
         """Leitura anterior do MESMO arquivo (mesmo nome e mesmo texto) em atos_importados -> estrutura_json, evitando nova chamada à IA."""
         try:
@@ -259,7 +284,9 @@ class Repositorio:
             if not res_bd.data:
                 return None, []
             base_id = res_bd.data[0]['id']
-            estado = res_bd.data[0].get("documento_consolidado_json")
+            estado = _como_dict(res_bd.data[0].get("documento_consolidado_json")) or None
+            if estado:
+                estado.pop("base_original_dispositivos", None)   # snapshot do original não vai para a IA (só para reprocessar em ordem)
             res_alt = self.sb.table("portarias_alteradoras").select("nome_padronizado").eq("portaria_base_id", base_id).execute()
             ja = [r['nome_padronizado'] for r in (res_alt.data or []) if r.get('nome_padronizado')]
             return (json.dumps(estado) if estado else None), ja
