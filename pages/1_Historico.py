@@ -13,6 +13,7 @@ from menu_utils import configurar_pagina, exigir_login, renderizar_cabecalho, re
 from db_utils import obter_supabase, obter_repositorio
 import concorrencia as conc
 import ui_theme as ui
+from tempo_br import fmt_br
 import exportacao
 
 configurar_pagina("Histórico", "🗄️")
@@ -320,7 +321,7 @@ with tab_vers:
         with st.expander(f"{nome_b} · {len(lst)} versão(ões)", icon=":material/folder:"):
             for v in lst:
                 st.markdown(f"**{escape(str(v['tipo_versao']).upper())}** — {escape(str(v.get('descricao', '')))}  \n"
-                            f"Alteradoras: {escape(', '.join(v.get('alteradoras_aplicadas') or []) or 'nenhuma')} · criada em {escape(str(v['criado_em']))}", unsafe_allow_html=True)
+                            f"Alteradoras: {escape(', '.join(v.get('alteradoras_aplicadas') or []) or 'nenhuma')} · criada em {escape(fmt_br(v['criado_em'], '%d/%m/%Y %H:%M'))}", unsafe_allow_html=True)
                 chave = f"ver_{v['id']}"
                 if st.button("Preparar arquivos", key=f"prepv_{v['id']}", icon=":material/build:"):
                     try:
@@ -347,7 +348,7 @@ with tab_ia:
     if not mem:
         ui.vazio("Nenhuma correção registrada", "As correções aparecem depois que alguém salva um documento editado.", "sparkles")
     for m in mem:
-        with st.expander(f"Correção #{m.get('id')} · {str(m.get('data_registro') or m.get('created_at') or '')[:10]}", icon=":material/psychology:"):
+        with st.expander(f"Correção #{m.get('id')} · {fmt_br(m.get('data_registro') or m.get('created_at'), '%d/%m/%Y %H:%M')}", icon=":material/psychology:"):
             cA, cB = st.columns(2)
             cA.markdown("**Texto gerado pela IA**")
             cA.code(m.get("texto_ia") or "", language=None)

@@ -13,6 +13,7 @@ from menu_utils import configurar_pagina, exigir_login, renderizar_cabecalho, re
 from db_utils import obter_supabase
 import concorrencia as conc
 import ui_theme as ui
+from tempo_br import fmt_br
 
 configurar_pagina("Usuários", "👥")
 exigir_login("Você precisa fazer login para acessar o painel de usuários.", somente_admin=True)
@@ -75,7 +76,7 @@ with tab_lista:
         ui.vazio("Nenhum usuário encontrado", "Cadastre o primeiro na aba Novo usuário.", "users")
     for usr in usuarios:
         uid, nome = usr["id"], usr["username"]
-        criado = str(usr.get("created_at") or "")[:10] or "—"
+        criado = fmt_br(usr.get("created_at"), "%d/%m/%Y %H:%M")
         eh_admin_alvo = nome.lower() == "admin"
         eu = nome.lower() == conc.usuario_atual().lower()
         selos = (ui.badge("Online", "ok", pulso=True) if nome.lower() in online else ui.badge("Offline")) \
@@ -146,6 +147,6 @@ with tab_ativ:
         if not evs:
             st.caption("Sem eventos desde o último reinício do servidor.")
         for ev in evs:
-            q = time.strftime("%d/%m %H:%M:%S", time.localtime(ev["quando"]))
+            q = fmt_br(ev["quando"], "%d/%m %H:%M:%S")
             st.markdown(f'<span style="font-size:.86rem"><b>{escape(ev["usuario"])}</b> · {escape(ev["acao"].replace("_", " "))} '
                         f'<span style="color:#64748B">{escape(ev["detalhe"])} · {q}</span></span>', unsafe_allow_html=True)
