@@ -37,6 +37,7 @@ from menu_utils import configurar_pagina, renderizar_cabecalho, renderizar_menu,
 from db_utils import obter_supabase, obter_repositorio, kpis_cache
 import concorrencia as conc
 import ui_theme as ui
+from tempo_br import fmt_br
 import copy
 import exportacao
 
@@ -711,7 +712,7 @@ with st.expander("Atividade recente da equipe", icon=":material/history:"):
     if not eventos:
         st.caption("Nenhuma atividade registrada desde o último reinício do servidor.")
     for ev in eventos:
-        quando = time.strftime("%H:%M:%S", time.localtime(ev["quando"]))
+        quando = fmt_br(ev["quando"], "%d/%m %H:%M:%S")
         st.markdown(f'{ui.avatar(ev["usuario"])} &nbsp; **{escape(ev["usuario"])}** · {escape(ev["acao"].replace("_", " "))} '
                     f'<span style="color:#64748B">— {escape(ev["detalhe"])} · {quando}</span>', unsafe_allow_html=True)
 
