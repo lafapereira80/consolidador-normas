@@ -27,9 +27,9 @@ PROVEDORES_IA = {
     },
     "Mistral AI (Large / Small)": {
         "motor": "mistral",
-        # Large 4 já é GA (mistral-large-4). Small 4 fixado na versão datada (mistral-small-2603) em vez do alias -latest.
+        # Large 4 (GA) exige plano pago (403 tier_not_allowed na camada gratuita), por isso Small 4 vem primeiro. Small 4 fixado na versão datada (mistral-small-2603) em vez do alias -latest.
         # Medium 3.5 e Large 3 estão deprecados desde 31/10/2026 (aposentadoria em 30/04/2027); Small 3.2/Medium 3.1 já foram aposentados.
-        "modelos": ["mistral-large-4", "mistral-small-2603"],
+        "modelos": ["mistral-small-2603", "mistral-large-4"],
         "secret": "MISTRAL_API_KEY",
         "visao": True,
     },
