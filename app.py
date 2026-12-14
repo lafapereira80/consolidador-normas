@@ -493,7 +493,8 @@ def processar_arquivo(arquivo, api_key, provedor):
             identificacao = None
     if identificacao is None:
         resultado = executar_com_fallback(api_key.strip(), prompt, IdentificacaoAto, provedor)
-        identificacao = resultado.model_dump()
+        identificacao = (resultado.model_dump() if hasattr(resultado, "model_dump")
+                         else IdentificacaoAto.model_validate_json(resultado.text).model_dump())
 
     ato_lido = repo.localizar_ato_lido(identificacao)
 
