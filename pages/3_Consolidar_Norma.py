@@ -223,6 +223,9 @@ Nunca assuma que o documento é necessariamente uma Portaria. Regras obrigatóri
    (conforme definido no sistema original)
 7. ANEXOS E CONTEÚDO PÓS-ASSINATURA: OBRIGATÓRIO ler e transcrever TODO o conteúdo após a assinatura.
 8. REVOGAÇÃO INTEGRAL: todos os dispositivos do ato revogado devem ser integralmente taxados.
+   Há revogação integral do ato base sempre que ele for citado como revogado no ato alterador, inclusive em lista:
+   "Art. 1º Ficam revogadas: I – a Portaria nº X/ÓRGÃO, de <data>; e II – a Portaria nº Y/ÓRGÃO, de <data>." (mesmo que o mesmo ato
+   também altere ou revogue outros atos). Revogação de artigo/parágrafo/inciso do ato base é parcial, não integral.
 9. ATO QUE ALTERA ATO ANTERIOR (ex.: "O art. 1º da Portaria nº X passa a vigorar com as seguintes alterações: 'Art. 1º ......' ... (NR)"):
    a) Linhas só com pontilhado ("....") e "Art. N ....." significam "mantidos os dispositivos anteriores": NUNCA os trate como revogação nem como texto novo.
    b) "(NR)" / "(NR)." indica nova redação e NÃO faz parte do texto do dispositivo: não o transcreva.
@@ -572,7 +575,7 @@ class CabecalhoNorma(BaseModel):
 
 class PlanoAlteracao(BaseModel):
     metadados: MetadadosNorma
-    revogacao_integral: bool = Field(description="True somente se o ato alterador revoga o ato base COMO UM TODO (inclusive por cláusula 'revogadas as disposições em contrário, em especial <ato base>').")
+    revogacao_integral: bool = Field(description="True somente se o ato alterador revoga o ato base COMO UM TODO (inclusive por cláusula 'revogadas as disposições em contrário, em especial <ato base>' ou por lista do tipo 'Ficam revogadas: I – a Portaria nº X/ÓRGÃO, de <data>; II – ...' em que o ato base é um dos itens).")
     citacao_revogacao: str = Field(default="", description="Se revogacao_integral=True: citação exata no formato 'Art. 3 da PORTARIA Nº 5/PGJM, de 17 de janeiro de 2025' (artigo do ato alterador que revoga o ato base).")
 
 class AlteracaoLote(BaseModel):
@@ -790,6 +793,174 @@ def _aplicar_revogacao_integral(estado, citacao):
             d["nota_remissiva"] = nota
     return estado
 
+# =====================================================================
+# DETECÇÃO DETERMINÍSTICA DE REVOGAÇÃO DE ATOS (sem IA)
+# Reconhece, no ato alterador, cláusulas como:
+#   "Art. 1º Ficam revogadas: I – a Portaria nº 155/PGJM, de 3 de agosto de 2026; e II – a Portaria nº 169/PGJM, ..."
+#   "Art. 3º Fica revogada a Portaria nº 5/PGJM, de ..."   |   "Revogam-se as disposições em contrário, em especial a Portaria ..."
+# Revogações PARCIAIS (de artigo, parágrafo, inciso etc. de outro ato) NÃO são tratadas como revogação integral.
+# =====================================================================
+_TIPOS_ATO = (r'(?i:Lei\s+Complementar|Lei\s+Delegada|Decreto-Lei|Decreto\s+Legislativo|Decreto|Resolu[çc](?:[ãa]o|[õo]es)|Portaria|'
+              r'Instru[çc](?:[ãa]o|[õo]es)\s+Normativ[ao]|Enunciado|Provimento|Ordem\s+de\s+Servi[çc]o|Medida\s+Provis[óo]ria|'
+              r'Emenda\s+Constitucional|Regimento\s+Interno|Lei)')
+_NUM_ATO = r'\d{1,3}(?:\.\d{3})+|\d+'
+_RE_CAB_REF = re.compile(r'(?P<tipo>' + _TIPOS_ATO + r')(?:s|es)?(?:\s+(?P<org>[A-Z][A-Za-z0-9\-]*(?:/[A-Z][A-Za-z0-9\-]*)*))?\s*[Nn]\s*\.?\s*[º°o]\s*s?\.?\s*(?=\d)')
+_RE_TOK_REF = re.compile(r'(?P<n>' + _NUM_ATO + r')(?:\s*/\s*(?P<s>\d{4}|[A-Za-z][A-Za-z0-9\-]*(?:/[A-Za-z][A-Za-z0-9\-]*)*))?'
+                         r'(?:\s*,?\s*de\s+(?P<d>\d{1,2})\s*[ºo°]?(?:\s+de)?\s+(?P<m>[A-Za-zçÇ]+)\s+de\s+(?P<a>\d{4}))?')
+_RE_SEP_REF = re.compile(r'\s*(?:,\s*e\b|,|\be\b|\bou\b)\s*(?=(?:[Nn]\s*\.?\s*[º°o]\s*s?\.?\s*\d|\d[\d.]*\s*(?:/|,\s*de\b)))')
+_RE_NO_REF = re.compile(r'[Nn]\s*\.?\s*[º°o]\s*s?\.?\s*')
+_MESES_ATO = {'janeiro': 1, 'fevereiro': 2, 'marco': 3, 'abril': 4, 'maio': 5, 'junho': 6, 'julho': 7, 'agosto': 8,
+              'setembro': 9, 'outubro': 10, 'novembro': 11, 'dezembro': 12}
+
+def _tipo_ato_norm(t):
+    t = re.sub(r'\s+', ' ', _norm_txt(t))
+    if t.startswith('resolu'): return 'resolucao'
+    if t.startswith('instru'): return 'instrucao normativa'
+    return t
+
+def _parse_refs(texto):
+    """Lista de referências a atos normativos no texto: tipo, número, sigla(s), ano e posição."""
+    texto = texto or ""
+    refs = []
+    for mc in _RE_CAB_REF.finditer(texto):
+        pos, toks = mc.end(), []
+        while True:
+            mt = _RE_TOK_REF.match(texto, pos)
+            if not mt: break
+            toks.append(mt); pos = mt.end()
+            ms = _RE_SEP_REF.match(texto, pos)
+            if not ms: break
+            pos = ms.end()
+            mn = _RE_NO_REF.match(texto, pos)
+            if mn: pos = mn.end()
+        if not toks: continue
+        sigla_org = set(t for t in (mc.group('org') or '').upper().split('/') if t)
+        ult_sigla = next((set(x for x in t.group('s').upper().split('/') if x) for t in reversed(toks) if t.group('s') and not t.group('s').isdigit()), set())
+        ult_ano = next((int(t.group('s')) for t in reversed(toks) if t.group('s') and t.group('s').isdigit()), None)
+        for t in toks:
+            sigla = set(sigla_org)
+            if t.group('s') and not t.group('s').isdigit(): sigla |= set(x for x in t.group('s').upper().split('/') if x)
+            elif not t.group('s'): sigla |= ult_sigla
+            ano = int(t.group('a')) if t.group('a') else (int(t.group('s')) if t.group('s') and t.group('s').isdigit() else ult_ano)
+            mes = _MESES_ATO.get(_norm_txt(t.group('m') or '')) if t.group('m') else None
+            refs.append({"tipo": _tipo_ato_norm(mc.group('tipo')), "numero": int(t.group('n').replace('.', '')), "sigla": sigla, "ano": ano,
+                         "dia": int(t.group('d')) if t.group('d') and mes else None, "mes": mes, "pos": mc.start(), "ini_tok": t.start(), "end": t.end()})
+    return refs
+
+def _ref_corresponde(ref, alvo):
+    """True se a referência 'ref' (citada num ato) identifica o ato 'alvo' (mesma estrutura de _parse_refs)."""
+    if not ref or not alvo: return False
+    if ref["numero"] != alvo["numero"]: return False
+    if ref.get("tipo") and alvo.get("tipo") and ref["tipo"] != alvo["tipo"]: return False
+    if ref.get("sigla") and alvo.get("sigla") and not (ref["sigla"] & alvo["sigla"]): return False
+    if ref.get("ano") and alvo.get("ano") and ref["ano"] != alvo["ano"]: return False
+    if ref.get("mes") and alvo.get("mes") and (ref["mes"], ref.get("dia")) != (alvo["mes"], alvo.get("dia")) and ref.get("dia") and alvo.get("dia"): return False
+    return True
+
+def _ref_do_ato(meta, nome=None):
+    """Referência normalizada de um ato a partir dos metadados (tipo/número/nome padronizado)."""
+    meta = meta or {}
+    cand = []
+    for s in (nome, meta.get("nome_padronizado"), f"{meta.get('tipo_documento') or ''} nº {meta.get('numero_documento') or ''}"):
+        if s: cand.extend(_parse_refs(str(s)))
+    if not cand: return None
+    ref = dict(cand[0])
+    if not ref.get("ano"):
+        m = re.search(r'(\d{4})', str(meta.get("data_assinatura") or ""))
+        if m: ref["ano"] = int(m.group(1))
+    return ref
+
+_RE_CLAUSULA_REVOGA = re.compile(r'^(?:(?:ficam?|ficar[aã]o|fica-se)\b[^.;:]{0,60}?\brevog|revogam?-se\b|revoga-se\b)')
+_RE_PARCIAL_ANTES = re.compile(r'(?:\b(?:arts?|artigos?|paragrafos?|incisos?|alineas?|caput|anexos?|capitulos?|titulos?|secoes|secao|itens?|dispositivos?|'
+                               r'alterad\w*|regulament\w*|complement\w*|modific\w*|inclu[ií]d\w*|acrescid\w*|alteram?|altera)\b|§)')
+_RE_PARCIAL_DEPOIS = re.compile(r'\b(?:exceto|salvo|ressalvad\w+|no\s+que\s+(?:se\s+)?(?:refer\w*|disp\w*|contrari\w*)|na\s+parte|nos?\s+(?:termos|casos))\b')
+_RE_ART_LINHA = re.compile(r'^Art\.?\s*(\d+)\s*[º°o]?\s*[-–—.]?\s*(.*)$', re.IGNORECASE)
+
+def _refs_revogadas(texto):
+    """[(ref, 'N')]: atos revogados INTEGRALMENTE pelo texto (N = número do artigo que revoga)."""
+    linhas = [_plano(l) for l in (texto or "").split("\n")]
+    saida = []
+    for i, ln in enumerate(linhas):
+        m = _RE_ART_LINHA.match(ln)
+        if not m: continue
+        resto = m.group(2)
+        if not _RE_CLAUSULA_REVOGA.match(_norm_txt(resto)): continue
+        bloco = [resto]
+        for ln2 in linhas[i + 1:i + 26]:
+            if not ln2 or _RE_ART_LINHA.match(ln2) or _RE_CAP.match(ln2) or _RE_ANEXO.match(ln2): 
+                if not ln2: continue
+                break
+            bloco.append(ln2)
+        bloco = " ".join(bloco)
+        ant = 0
+        for ref in _parse_refs(bloco):
+            ctx = bloco[ant:ref["pos"]].split(';')[-1]
+            ant = ref["end"]
+            if _RE_PARCIAL_ANTES.search(_norm_txt(ctx)): continue
+            tail = bloco[ref["end"]:ref["end"] + 90].split(';')[0]
+            if _RE_PARCIAL_DEPOIS.search(_norm_txt(tail)): continue
+            saida.append((ref, m.group(1)))
+    return saida
+
+def _artigo_que_revoga_ato(texto, meta, nome=None):
+    """Número do artigo do 'texto' que revoga INTEGRALMENTE o ato descrito por 'meta'/'nome'; None se não revoga."""
+    alvo = _ref_do_ato(meta, nome)
+    if not alvo: return None
+    for ref, art in _refs_revogadas(texto):
+        if _ref_corresponde(ref, alvo): return art
+    return None
+
+_RE_PLACEHOLDER_DATA = re.compile(r'\(\s*data\s+de\s+assinatura[^)]*\)', re.IGNORECASE)
+_RE_ASSINATURA_SEI = re.compile(r'assinado\s+eletronicamente.{0,300}?\bem\s+(\d{2})/(\d{2})/(\d{4})', re.IGNORECASE | re.DOTALL)
+_NOMES_MES = ['janeiro', 'fevereiro', 'março', 'abril', 'maio', 'junho', 'julho', 'agosto', 'setembro', 'outubro', 'novembro', 'dezembro']
+
+def _data_assinatura_sei(texto):
+    m = _RE_ASSINATURA_SEI.search(texto or "")
+    if not m: return None
+    d, mes, a = int(m.group(1)), int(m.group(2)), int(m.group(3))
+    if not 1 <= mes <= 12: return None
+    return f"{d} de {_NOMES_MES[mes - 1]} de {a}", f"{a:04d}-{mes:02d}-{d:02d}"
+
+def _corrigir_placeholder_data(valor, texto):
+    """Troca '(data de assinatura do documento)' (placeholder do SEI no título) pela data da assinatura eletrônica."""
+    if not isinstance(valor, str) or not _RE_PLACEHOLDER_DATA.search(valor): return valor
+    ds = _data_assinatura_sei(texto)
+    return _RE_PLACEHOLDER_DATA.sub(ds[0], valor) if ds else valor
+
+def _reagrupar_por_revogacao(triagem, textos):
+    """Se um ato do lote revoga INTEGRALMENTE outro ato do lote, ambos ficam no mesmo grupo; grupo sem 'Base' ganha como Base o ato
+    revogado mais antigo. Só mexe em grupos envolvidos numa revogação explícita (demais ficam exatamente como a triagem classificou)."""
+    msgs, tocados, alvos_de = [], set(), {}
+    metas = {a.get('nome_arquivo_upload'): _ref_do_ato({}, a.get('nome_padronizado_identificado')) for a in triagem}
+    for a in triagem:
+        if a.get('tipo') != 'Alteradora': continue
+        txt = _texto_unico(textos.get(a.get('nome_arquivo_upload')))
+        if not txt: continue
+        for ref, _art in _refs_revogadas(txt):
+            for alvo in triagem:
+                if alvo is a or not _ref_corresponde(ref, metas.get(alvo.get('nome_arquivo_upload'))): continue
+                alvos_de.setdefault(a['nome_arquivo_upload'], []).append(alvo['nome_arquivo_upload'])
+                ga, gt = a.get('grupo_id'), alvo.get('grupo_id')
+                if ga == gt:
+                    tocados.add(gt); continue
+                itens_a = [x for x in triagem if x.get('grupo_id') == ga]
+                itens_t = [x for x in triagem if x.get('grupo_id') == gt]
+                if sum(1 for x in itens_a + itens_t if x.get('tipo') == 'Base') <= 1:
+                    for x in itens_a: x['grupo_id'] = gt
+                else:
+                    a['grupo_id'] = gt
+                tocados.add(gt)
+                msgs.append(("info", f"🔗 '{a.get('nome_padronizado_identificado')}' revoga '{alvo.get('nome_padronizado_identificado')}': os atos foram agrupados para a consolidação."))
+    for g in tocados:
+        itens = [x for x in triagem if x.get('grupo_id') == g]
+        if len(itens) < 2 or any(x.get('tipo') == 'Base' for x in itens): continue
+        nomes_alvo = {n for lst in alvos_de.values() for n in lst}
+        cands = [x for x in itens if x.get('nome_arquivo_upload') in nomes_alvo] or itens
+        base = sorted(cands, key=lambda x: x.get('data_oficial_iso') or '9999')[0]
+        base['tipo'] = 'Base'
+        msgs.append(("info", f"🧭 Nenhum ato original foi identificado no grupo; '{base.get('nome_padronizado_identificado')}' (o ato revogado mais antigo) será usado como base."))
+    return msgs
+
 def _chars_estado(estado):
     tot = 0
     for d in (estado or {}).get("dispositivos", []) or []:
@@ -960,6 +1131,14 @@ def _processar_cascata_lotes(key, provedor, arquivo_base, alteradoras, textos_ex
             "preâmbulo e assinatura). NÃO transcreva os dispositivos (artigos). Texto do início do ato:\n" + texto_base[:9000]
         ], CabecalhoNorma, provedor, low)
         cab = json.loads(resp_cab.text)
+        try:
+            nb = cab.get("norma_base") or {}
+            for campo in ("nome_padronizado", "data_assinatura"):
+                nb[campo] = _corrigir_placeholder_data(nb.get(campo), texto_base)
+            for campo in ("titulo_portaria", "cabecalho_complemento"):
+                cab[campo] = _corrigir_placeholder_data(cab.get(campo), texto_base)
+        except Exception:
+            pass
         seg = segmentar_dispositivos(texto_base, cab.get("assinatura_nome"), cab.get("assinatura_cargo"))
         if not seg:
             raise Exception("Não foi possível segmentar os dispositivos do ato base.")
@@ -979,10 +1158,22 @@ def _processar_cascata_lotes(key, provedor, arquivo_base, alteradoras, textos_ex
         itens_alt = textos_extraidos[alt['nome_arquivo_upload']]
         txt_alt = _texto_unico(itens_alt)
         head = (txt_alt or "")[:LIMITE_CHARS_PLANO] if txt_alt else None
-        conteudo_plano = [f"ATO BASE ALVO: {nome_base}. Analise o ato alterador abaixo e identifique seus metadados e se ele REVOGA INTEGRALMENTE o ato base."]
+        conteudo_plano = [f"ATO BASE ALVO: {nome_base}. Analise o ato alterador abaixo e identifique seus metadados e se ele REVOGA INTEGRALMENTE o ato base. "
+                          "Atenção: o ato base é revogado integralmente também quando listado num dispositivo como 'Ficam revogadas: I – a Portaria nº X/ÓRGÃO, de ...; II – ...' "
+                          "(mesmo que o ato altere ou revogue outros atos). Se a data no título for um placeholder como '(data de assinatura do documento)', "
+                          "use a data da assinatura eletrônica no rodapé do documento."]
         conteudo_plano += [head] if head else _conteudo_alteradora(itens_alt, LIMITE_CHARS_PLANO)
         resp_plano = executar_com_fallback(key, conteudo_plano, PlanoAlteracao, provedor, low)
-        return json.loads(resp_plano.text), head
+        plano_j = json.loads(resp_plano.text)
+        try:
+            txt_ref = txt_alt or "\n".join(i for i in itens_alt if isinstance(i, str))
+            mt = plano_j.get("metadados") or {}
+            for campo in ("nome_padronizado", "data_assinatura"):
+                mt[campo] = _corrigir_placeholder_data(mt.get(campo), txt_ref)
+            plano_j["citacao_revogacao"] = _corrigir_placeholder_data(plano_j.get("citacao_revogacao"), txt_ref)
+        except Exception:
+            pass
+        return plano_j, head
 
     planos = {}
     if alteradoras:
@@ -991,20 +1182,50 @@ def _processar_cascata_lotes(key, provedor, arquivo_base, alteradoras, textos_ex
             for fp, nome_up in futs_p.items():
                 planos[nome_up] = fp.result()
 
+    # Revogação integral do ato base detectada deterministicamente no texto (cláusula 'Ficam revogadas: I – a Portaria nº X ...').
+    det_base = {}
     for alt in alteradoras:
+        nome_up = alt['nome_arquivo_upload']
+        try:
+            txt_det = _texto_unico(textos_extraidos[nome_up])
+            det_base[nome_up] = _artigo_que_revoga_ato(txt_det, cons.get("norma_base"), nome_base) if txt_det else None
+        except Exception:
+            det_base[nome_up] = None
+
+    def _revogada_por_posterior(i_alt):
+        """Alteradora revogada por outra POSTERIOR do mesmo lote que, por sua vez, revoga integralmente o ato base."""
+        meta_i = (planos[alteradoras[i_alt]['nome_arquivo_upload']][0] or {}).get("metadados") or {}
+        for j in range(i_alt + 1, len(alteradoras)):
+            nome_j = alteradoras[j]['nome_arquivo_upload']
+            if not det_base.get(nome_j): continue
+            try:
+                if _artigo_que_revoga_ato(_texto_unico(textos_extraidos[nome_j]) or "", meta_i, alteradoras[i_alt].get("nome_padronizado_identificado")):
+                    return True
+            except Exception:
+                pass
+        return False
+
+    for i_alt, alt in enumerate(alteradoras):
         itens_alt = textos_extraidos[alt['nome_arquivo_upload']]
         plano, head = planos[alt['nome_arquivo_upload']]
+        if det_base.get(alt['nome_arquivo_upload']) and not plano.get("revogacao_integral"):
+            plano["revogacao_integral"] = True
+            plano["citacao_revogacao"] = ""
         meta = plano["metadados"]
         if meta.get("nome_padronizado") and not any(n.get("nome_padronizado") == meta["nome_padronizado"] for n in cons["normas_alteradoras"]):
             cons["normas_alteradoras"].append(meta)
         nome_alt = meta.get("nome_padronizado") or alt.get("nome_padronizado_identificado", "")
         if plano.get("revogacao_integral"):
             cit = _normalizar_citacao(plano.get("citacao_revogacao"))
+            if det_base.get(alt['nome_arquivo_upload']) and (not cit.lower().startswith("art") or nome_alt.lower() not in cit.lower()):
+                cit = f"Art. {det_base[alt['nome_arquivo_upload']]} da {nome_alt}"
             if not cit.lower().startswith("art"):
                 m = next((re.match(r'^Art\.\s*(\d+)', _plano(l)) for l in (head or "").split("\n") if re.match(r'^Art\.\s*\d+', _plano(l)) and 'revog' in _plano(l).lower()), None)
                 cit = f"Art. {m.group(1) if m else '?'} da {nome_alt}"
             estado = _aplicar_revogacao_integral(estado, cit)
             mensagens.append(("info", f"📚 '{nome_alt}' revoga integralmente '{nome_base}': todos os {len(estado)} dispositivos foram taxados (Revogado pelo {cit})."))
+        elif _revogada_por_posterior(i_alt):
+            mensagens.append(("info", f"📚 '{nome_alt}' foi revogada por ato posterior que também revoga integralmente '{nome_base}': não foi aplicada isoladamente."))
         else:
             estado = _aplicar_alteracoes_pontuais(key, provedor, thinking_level, nome_alt, itens_alt, estado, memoria_aprendida, mensagens)
         if alt.get("nome_arquivo_upload") and alt["nome_arquivo_upload"] not in cons["arquivos_alteradores_identificados"]:
@@ -1224,7 +1445,7 @@ def analisar_lote_arquivos(arquivos, key, provedor, thinking_level="medium", dpi
             if progresso:
                 progresso.progress((idx + 1) / (total_arquivos * 2), text=f"Extraindo conteúdo de {futuros[fut]}...")
 
-    contents_triagem = [f"Analise os documentos. Agrupe cada ato original com seus derivativos presentes neste lote. Se uma Alteradora citar um ato original que NÃO está entre os arquivos deste lote, preencha ato_base_referenciado_tipo/numero com o que ela declara alterar/revogar, para localização posterior no banco de dados. ARQUIVOS: {', '.join(textos_extraidos.keys())}"]
+    contents_triagem = [f"Analise os documentos. Agrupe cada ato original com seus derivativos presentes neste lote. Se uma Alteradora citar um ato original que NÃO está entre os arquivos deste lote, preencha ato_base_referenciado_tipo/numero com o que ela declara alterar/revogar, para localização posterior no banco de dados. Se um ato do lote revoga, suspende ou altera outro ato que também está no lote, ambos devem ficar no MESMO grupo_id. Se a data no título for um placeholder como '(data de assinatura do documento)', use a data da assinatura eletrônica no rodapé. ARQUIVOS: {', '.join(textos_extraidos.keys())}"]
     for nome_t, partes in textos_extraidos.items(): contents_triagem.extend(_resumo_triagem(nome_t, partes))
     if progresso:
         progresso.progress(0.5, text="Classificando documentos...")
@@ -1242,6 +1463,19 @@ def analisar_lote_arquivos(arquivos, key, provedor, thinking_level="medium", dpi
     arquivos_nao_classificados = [n for n in textos_extraidos.keys() if n not in nomes_classificados]
 
     mensagens_processamento, erros_processamento = [], []
+
+    # Corrige placeholder de data no título (SEI) e reagrupa atos ligados por revogação integral explícita.
+    try:
+        for a in triagem_dados:
+            txt_a = _texto_unico(textos_extraidos.get(a.get('nome_arquivo_upload')))
+            if not txt_a: continue
+            a['nome_padronizado_identificado'] = _corrigir_placeholder_data(a.get('nome_padronizado_identificado'), txt_a)
+            if not a.get('data_oficial_iso') or _RE_PLACEHOLDER_DATA.search(str(a.get('data_oficial_iso'))):
+                ds = _data_assinatura_sei(txt_a)
+                if ds: a['data_oficial_iso'] = ds[1]
+        mensagens_processamento.extend(_reagrupar_por_revogacao(triagem_dados, textos_extraidos))
+    except Exception:
+        pass
 
     grupos = {}
     for a in triagem_dados: grupos.setdefault(a.get('grupo_id', 0), []).append(a)
