@@ -61,8 +61,12 @@ def test_reagrupamento_por_revogacao(ns):
            {"nome_arquivo_upload": "169.pdf", "tipo": "Alteradora", "grupo_id": 2, "nome_padronizado_identificado": "PORTARIA Nº 169/PGJM, de 7 de agosto de 2026", "data_oficial_iso": "2026-08-07"},
            {"nome_arquivo_upload": "289.pdf", "tipo": "Alteradora", "grupo_id": 3, "nome_padronizado_identificado": "PORTARIA Nº 289/PGJM, de 11 de dezembro de 2026", "data_oficial_iso": "2026-12-11"}]
     ns["_reagrupar_por_revogacao"](tri, {"289.pdf": [T289]})
-    assert len({a["grupo_id"] for a in tri}) == 1
-    assert [a["tipo"] for a in tri] == ["Base", "Alteradora", "Alteradora"]
+    assert len({a["grupo_id"] for a in tri[:3]}) == 1
+    assert [a["tipo"] for a in tri[:3]] == ["Base", "Alteradora", "Alteradora"]
+    # 169 (revogada, mas não base) ganha consolidação própria: nova Base 169 + Alteradora 289 em grupo novo
+    extra = tri[3:]
+    assert [(e["nome_arquivo_upload"], e["tipo"]) for e in extra] == [("169.pdf", "Base"), ("289.pdf", "Alteradora")]
+    assert extra[0]["grupo_id"] == extra[1]["grupo_id"] not in {a["grupo_id"] for a in tri[:3]}
 
 
 def test_triagem_sem_revogacao_nao_e_alterada(ns):
@@ -107,3 +111,68 @@ def test_cascata_289_revoga_155_e_pula_169(ns):
         assert "<strike>" in d["texto_principal_alterada"]
     assert cons["arquivos_alteradores_identificados"] == ["169.pdf", "289.pdf"]
     assert any("revoga integralmente" in m[1] for m in msgs)
+
+
+def test_lote_completo_gera_uma_consolidacao_por_ato_revogado(ns):
+    """3 PDFs reais (155, 169, 289), IA simulada que NÃO reconhece a revogação: saem 2 consolidações (155 e 169), ambas revogadas pela 289."""
+    from pdf_extrator import extrair_conteudo
+    up = "/mnt/user-data/uploads/"
+    nomes = ["SEI_PGJM-1872768-Portaria-PGJM.pdf", "SEI_PGJM-1879567-Portaria-PGJM.pdf", "SEI_1930933___Portaria_PGJM_289.pdf"]
+    if not all(os.path.exists(up + n) for n in nomes):
+        pytest.skip("PDFs de exemplo indisponíveis")
+    ident = {nomes[0]: ("155", "PORTARIA Nº 155/PGJM, de 3 de agosto de 2026", "2026-08-03"),
+             nomes[1]: ("169", "PORTARIA Nº 169/PGJM, de 7 de agosto de 2026", "2026-08-07"),
+             nomes[2]: ("289", "PORTARIA Nº 289/PGJM, de (data de assinatura do documento)", "")}
+    class Arq:
+        def __init__(self, n): self.name, self._b = n, open(up + n, "rb").read()
+        def getvalue(self): return self._b
+    def falso(key, conteudo, schema, provedor, thinking_level=None):
+        n = schema.__name__
+        R = lambda o: type("R", (), {"text": json.dumps(o)})
+        if n == "TriagemDocumentos":
+            return R({"arquivos": [{"nome_arquivo_upload": f, "tipo": "Alteradora", "grupo_id": k + 1, "nome_padronizado_identificado": v[1], "data_oficial_iso": v[2]}
+                                   for k, (f, v) in enumerate(ident.items())]})
+        txt = " ".join(str(c) for c in conteudo)
+        meta = lambda num, nome: {"tipo_documento": "PORTARIA", "numero_documento": f"{num}/PGJM", "orgao_emissor": "PGJM", "data_assinatura": "", "nome_padronizado": nome}
+        if n == "CabecalhoNorma":
+            num = "155" if "Portaria nº 155/PGJM, de (data" in txt else "169"
+            nome = ident[nomes[0] if num == "155" else nomes[1]][1]
+            return R({"norma_base": meta(num, nome), "cabecalho_complemento": "", "orgaos_emissores": "MPM", "titulo_portaria": nome, "ementa": "", "preambulo": "",
+                      "assinatura_nome": "CLAURO ROBERTO DE BORTOLLI", "assinatura_cargo": "Procurador-Geral de Justiça Militar"})
+        if n == "PlanoAlteracao":
+            if "Ficam revogadas" in txt: return R({"metadados": meta("289", ident[nomes[2]][1]), "revogacao_integral": False, "citacao_revogacao": ""})
+            return R({"metadados": meta("169", ident[nomes[1]][1]), "revogacao_integral": False, "citacao_revogacao": ""})
+        raise AssertionError(f"chamada de IA inesperada: {n}")
+    ns["executar_com_fallback"] = falso
+    ns["resgatar_memoria"] = lambda: ""
+    res = ns["analisar_lote_arquivos"]([Arq(n) for n in nomes], "k", "p", thinking_level="low")
+    assert not res["erros"], res["erros"]
+    cons = res["consolidacoes_geradas"]
+    assert sorted(c["norma_base"]["numero_documento"] for c in cons) == ["155/PGJM", "169/PGJM"]
+    for c in cons:
+        assert any(a["numero_documento"] == "289/PGJM" for a in c["normas_alteradoras"])
+        assert c["dispositivos"]
+        for d in c["dispositivos"]:
+            assert "Revogado pelo Art. 1 da PORTARIA Nº 289/PGJM, de 11 de dezembro de 2026" in d["texto_principal_consolidada"], d
+
+
+def test_abas_quando_ha_varias_consolidacoes():
+    from streamlit.testing.v1 import AppTest
+    import copy
+    sys.path.insert(0, os.path.join(RAIZ, "tests"))
+    from test_consolidar_multiusuario import cons as mk
+    def abrir(lista):
+        at = AppTest.from_file(PAG, default_timeout=90)
+        at.secrets["supabase"] = {"url": "http://fake", "key": "fake"}
+        at.session_state["autenticado"] = True; at.session_state["usuario"] = "maria.silva"; at.session_state["papel"] = "usuario"
+        pacote = {"consolidacoes_geradas": lista, "arquivos_nao_alterados": [], "referencias_pendentes": [], "arquivos_nao_classificados": [], "mensagens": [], "erros": []}
+        at.session_state["dados_processados"] = pacote; at.session_state["dados_originais_ia"] = copy.deepcopy(pacote)
+        return at.run()
+    c1, c2 = mk(["11/PGJM"], "A"), mk(["12/PGJM"], "B")
+    c2["norma_base"]["nome_padronizado"] = "PORTARIA Nº 98/PGJM, de 17 de janeiro de 2025"
+    c2["dispositivos"][0]["texto_principal_consolidada"] = "Art. 1º (Revogado pelo Art. 1 da PORTARIA Nº 5/PGJM, de 1 de janeiro de 2026)."
+    at = abrir([c1, c2])
+    assert not at.exception
+    assert [t.label for t in at.tabs] == ["PORTARIA Nº 99/PGJM", "PORTARIA Nº 98/PGJM (revogada)"]
+    um = abrir([c1])
+    assert not um.exception and len(um.tabs) == 0 and len(um.expander) >= 1
