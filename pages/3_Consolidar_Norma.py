@@ -959,6 +959,23 @@ def _reagrupar_por_revogacao(triagem, textos):
         base = sorted(cands, key=lambda x: x.get('data_oficial_iso') or '9999')[0]
         base['tipo'] = 'Base'
         msgs.append(("info", f"🧭 Nenhum ato original foi identificado no grupo; '{base.get('nome_padronizado_identificado')}' (o ato revogado mais antigo) será usado como base."))
+    # Cada ato revogado integralmente que ainda não é base de um grupo ganha a PRÓPRIA consolidação (uma aba por ato):
+    # cópia do ato revogado como 'Base' + cópia do ato revogador como 'Alteradora', num grupo novo.
+    por_up = {a.get('nome_arquivo_upload'): a for a in triagem}
+    prox = max([g for g in (x.get('grupo_id') for x in triagem) if isinstance(g, int)] or [0]) + 1
+    novos, feitos = [], set()
+    for rev_up, alvos in alvos_de.items():
+        for alvo_up in alvos:
+            alvo, rev = por_up.get(alvo_up), por_up.get(rev_up)
+            if not alvo or not rev or alvo.get('tipo') == 'Base' or (rev_up, alvo_up) in feitos: continue
+            feitos.add((rev_up, alvo_up))
+            c_alvo, c_rev = dict(alvo), dict(rev)
+            c_alvo.update(tipo='Base', grupo_id=prox, ato_base_referenciado_tipo=None, ato_base_referenciado_numero=None)
+            c_rev.update(tipo='Alteradora', grupo_id=prox, ato_base_referenciado_tipo=None, ato_base_referenciado_numero=None)
+            novos += [c_alvo, c_rev]
+            msgs.append(("info", f"🗂️ '{alvo.get('nome_padronizado_identificado')}' foi revogada por '{rev.get('nome_padronizado_identificado')}': consolidação própria gerada para este ato."))
+            prox += 1
+    triagem.extend(novos)
     return msgs
 
 def _chars_estado(estado):
@@ -1670,6 +1687,22 @@ if dados:
             ato_ref = f"{ref.get('ato_referenciado_tipo', 'Desconhecido')} {ref.get('ato_referenciado_numero', 'Desconhecido')}"
             ui.cartao(f'{ui.icone("clock", 17)} Referência: {escape(ato_ref)}', f"<p>Alteradora(s): {escape(', '.join(ref.get('arquivos_alteradores', [])))}</p>", "warn")
 
+    def _rotulo_aba(c, i):
+        nb = str((c.get('norma_base') or {}).get('nome_padronizado') or f"Consolidação {i + 1}")
+        curto = re.split(r',\s*de\s', nb, maxsplit=1)[0].strip() or nb
+        disps = c.get('dispositivos') or []
+        if disps and all('revogado pelo' in _plano(d.get('texto_principal_consolidada')).lower() for d in disps):
+            curto += " (revogada)"
+        return curto
+
+    # Uma aba por consolidação quando há mais de uma (ex.: Portaria 155 e Portaria 169 revogadas pela 289)
+    _rotulos, _vistos = [], {}
+    for _i, _c in enumerate(consolidacoes):
+        _r = _rotulo_aba(_c, _i)
+        _vistos[_r] = _vistos.get(_r, 0) + 1
+        _rotulos.append(_r if _vistos[_r] == 1 else f"{_r} ({_vistos[_r]})")
+    abas_cons = st.tabs(_rotulos) if len(consolidacoes) > 1 else None
+
     minhas = []
     for i, cons in enumerate(consolidacoes):
         nome_base = cons['norma_base']['nome_padronizado']
@@ -1683,7 +1716,9 @@ if dados:
         outro = reg.dono_da_trava(chave_trava, sid)
         conc.batimento("consolidar", "consolidando", nome_base)
 
-        with st.expander(f"{nome_base}  ·  alterada por {nome_alt}", expanded=True, icon=":material/folder_open:"):
+        with (abas_cons[i] if abas_cons else st.expander(f"{nome_base}  ·  alterada por {nome_alt}", expanded=True, icon=":material/folder_open:")):
+            if abas_cons:
+                st.markdown(f"**{escape(nome_base)}**  ·  alterada por {escape(nome_alt)}")
             if outro:
                 st.markdown(f'<div class="cn-aviso-trava">{ui.icone("users", 18)} {escape(outro["usuario"])} também está com esta norma aberta. '
                             f'Ao salvar, o sistema confere se há alterações dele que você ainda não tem.</div>', unsafe_allow_html=True)
